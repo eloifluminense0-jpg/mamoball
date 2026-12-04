@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import "MBHumanMacro.h"
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
@@ -31,6 +32,7 @@ typedef int (*ObscuredFloatEncryptMethod_t)(float value, int key, const MethodIn
 typedef void (*ObscuredFloatSetEncryptedMethod_t)(void *self, int encrypted, int key, const MethodInfo *method);
 
 void StartMacroPentaClickPowerKick(void);
+
 typedef struct {
     float x;
     float y;
@@ -72,15 +74,11 @@ static const double kMaxKickDownMs = 16.0;
 static const double kFrameGateFallbackMs = 34.0;
 static const double kReleaseAfterRecognizedMs = 0.0;
 static const double kRearmQuietMs = 18.0;
-static const double kMacroKickHoldMs = 20.0;
-static const double kMacroGapMs = 42.0;
-static const double kMacroPowerKickHoldMs = 72.0;
 static const double kKickSideSuppressMs = 180.0;
 static const int kMacroMaxQueuedCount = 8;
 static const CGFloat kMacroButtonSize = 96.0;
 static const CGFloat kMacroButtonMargin = 24.0;
 static const NSTimeInterval kMaxMacroTouchEventAgeSeconds = 0.25;
-static const uint64_t kMacroHoldIntervalNs = 500ull * 1000ull;
 static const uint64_t kPollIntervalNs = 500ull * 1000ull;
 
 static il2cpp_domain_get_t p_il2cpp_domain_get;
@@ -622,6 +620,7 @@ static void ReleaseInputButton(void *button) {
 }
 
 static void SetMacroButtonBusy(bool busy) {
+    (void)busy;
     if (!gMacroButton) {
         return;
     }
@@ -644,7 +643,7 @@ static void SetMacroButtonFlash(NSString *title) {
     });
 }
 
-static void StartMacroDb(void);
+static void TriggerHumanMacroSequence(bool fromKickRightHalf);
 
 static void FinishMacroDb(void) {
     FlorkGamePadRefs refs;
@@ -662,26 +661,18 @@ static void FinishMacroDb(void) {
     if (gMacroQueuedCount > 0) {
         gMacroQueuedCount--;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1ull * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            StartMacroPentaClickPowerKick();
+            TriggerHumanMacroSequence(false);
         });
     }
 }
 
-static void StartForcedButtonHold(int buttonKind, double holdMs, FlorkVoidBlock completion) {
-    __block dispatch_source_t holdTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    __block bool sentPointerDown = false;
-    uint64_t endNs = NowNs() + MsToNs(holdMs);
-
-    dispatch_source_set_timer(holdTimer,
-                              dispatch_time(DISPATCH_TIME_NOW, 0),
-                              kMacroHoldIntervalNs,
-                              100ull * 1000ull);
-    dispatch_source_set_event_handler(holdTimer, ^{
+static void ExecuteGameButtonHold(int buttonKind, double holdMs, FlorkVoidBlock completion) {
+    dispatch_async(dispatch_get_main_queue(), ^{
         FlorkGamePadRefs refs;
-        if (!GetGamePadRefs(&refs)) {
-            dispatch_source_cancel(holdTimer);
+        if (!GetGamePadRefs(&refs) ||
+            !gInputButtonOnPointerDownMethod ||
+            !gInputButtonOnPointerUpMethod) {
             gMacroDisabledUntilNs = NowNs() + MsToNs(3000.0);
-            gHasSavedGamepadButtonCooldown = false;
             gMacroQueuedCount = 0;
             gMacroRunning = false;
             SetMacroButtonFlash(@"OFF");
@@ -691,87 +682,64 @@ static void StartForcedButtonHold(int buttonKind, double holdMs, FlorkVoidBlock 
             return;
         }
 
-        UnlockKickTapWindow(refs.kickButtons);
-        PatchGamepadButtonCooldown(refs.layout);
-
         void *button = (buttonKind == FLORK_MACRO_BUTTON_POWER_KICK) ? refs.powerKickButton : refs.kickButton;
-        if (!sentPointerDown) {
-            CallInputButtonOnPointerDown(button);
-            sentPointerDown = true;
-        }
+        SaveGamepadButtonCooldown(refs.layout);
+        PatchGamepadButtonCooldown(refs.layout);
+        UnlockKickTapWindow(refs.kickButtons);
+
+        CallInputButtonOnPointerDown(button);
         WriteBool(button, off_InputButton_mIsPointerDown, true);
 
-        if (NowNs() >= endNs) {
-            ReleaseInputButton(button);
-            dispatch_source_cancel(holdTimer);
+        int64_t clampedHoldNs = (int64_t)(fmax(12.0, holdMs) * NSEC_PER_MSEC);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, clampedHoldNs), dispatch_get_main_queue(), ^{
+            FlorkGamePadRefs releaseRefs;
+            if (GetGamePadRefs(&releaseRefs)) {
+                void *releaseBtn = (buttonKind == FLORK_MACRO_BUTTON_POWER_KICK) ? releaseRefs.powerKickButton : releaseRefs.kickButton;
+                ReleaseInputButton(releaseBtn);
+                UnlockKickTapWindow(releaseRefs.kickButtons);
+            } else {
+                ReleaseInputButton(button);
+            }
+
             if (completion) {
                 completion();
             }
-        }
-    });
-    dispatch_resume(holdTimer);
-}
-
-static void StartMacroDbFromKickTouch(void) {
-    if (gMacroRunning) {
-        if (gMacroQueuedCount < kMacroMaxQueuedCount) {
-            gMacroQueuedCount++;
-        }
-        return;
-    }
-
-    FlorkGamePadRefs refs;
-    if (!GetGamePadRefs(&refs) ||
-        !gInputButtonOnPointerDownMethod ||
-        !gInputButtonOnPointerUpMethod) {
-        gMacroDisabledUntilNs = NowNs() + MsToNs(3000.0);
-        gMacroQueuedCount = 0;
-        return;
-    }
-
-    gMacroRunning = true;
-    gKickSideSuppressUntilNs = NowNs() + MsToNs(kKickSideSuppressMs);
-    SaveGamepadButtonCooldown(refs.layout);
-    PatchGamepadButtonCooldown(refs.layout);
-    UnlockKickTapWindow(refs.kickButtons);
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMacroKickHoldMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        FlorkGamePadRefs releaseRefs;
-        if (!gMacroRunning || !GetGamePadRefs(&releaseRefs)) {
-            gMacroRunning = false;
-            gHasSavedGamepadButtonCooldown = false;
-            gMacroQueuedCount = 0;
-            return;
-        }
-
-        ReleaseInputButton(releaseRefs.kickButton);
-        UnlockKickTapWindow(releaseRefs.kickButtons);
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMacroGapMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (!gMacroRunning) {
-                return;
-            }
-            StartForcedButtonHold(FLORK_MACRO_BUTTON_POWER_KICK, kMacroPowerKickHoldMs, ^{
-                if (!gMacroRunning) {
-                    return;
-                }
-                FinishMacroDb();
-            });
         });
     });
 }
 
-static void StartMacroDb(void) {
+static void EnsureHumanMacroConfigured(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        [[MBHumanMacro shared] setPreset:MBProfilePresetHuman];
+
+        [[MBHumanMacro shared] setTapHandler:^(CGPoint point, UIView *view, double holdMs) {
+            (void)view;
+            int kind = (point.x >= 1.5) ? FLORK_MACRO_BUTTON_POWER_KICK : FLORK_MACRO_BUTTON_KICK;
+            ExecuteGameButtonHold(kind, holdMs, ^{
+                if (kind == FLORK_MACRO_BUTTON_POWER_KICK) {
+                    FinishMacroDb();
+                }
+            });
+        }];
+    });
+}
+
+static void TriggerHumanMacroSequence(bool fromKickRightHalf) {
+    EnsureHumanMacroConfigured();
+
     if (gMacroRunning) {
         if (gMacroQueuedCount < kMacroMaxQueuedCount) {
             gMacroQueuedCount++;
         }
-        SetMacroButtonBusy(true);
+        if (!fromKickRightHalf) {
+            SetMacroButtonBusy(true);
+        }
         return;
     }
 
     uint64_t now = NowNs();
-    if (gMacroDisabledUntilNs != 0 && now < gMacroDisabledUntilNs) {
+    if (!fromKickRightHalf && gMacroDisabledUntilNs != 0 && now < gMacroDisabledUntilNs) {
         SetMacroButtonFlash(@"OFF");
         return;
     }
@@ -780,36 +748,39 @@ static void StartMacroDb(void) {
     if (!GetGamePadRefs(&refs) ||
         !gInputButtonOnPointerDownMethod ||
         !gInputButtonOnPointerUpMethod) {
-        FlorkLog(@"macro DB failed: gamepad refs or input methods are not ready");
+        if (!fromKickRightHalf) {
+            FlorkLog(@"macro DB failed: gamepad refs or input methods are not ready");
+            SetMacroButtonFlash(@"OFF");
+        }
         gMacroDisabledUntilNs = now + MsToNs(3000.0);
         gMacroQueuedCount = 0;
-        SetMacroButtonFlash(@"OFF");
         return;
     }
 
     gMacroRunning = true;
-    SetMacroButtonBusy(true);
-    SaveGamepadButtonCooldown(refs.layout);
-    PatchGamepadButtonCooldown(refs.layout);
-    UnlockKickTapWindow(refs.kickButtons);
+    if (fromKickRightHalf) {
+        gKickSideSuppressUntilNs = now + MsToNs(kKickSideSuppressMs);
+    } else {
+        SetMacroButtonBusy(true);
+    }
 
-    StartForcedButtonHold(FLORK_MACRO_BUTTON_KICK, kMacroKickHoldMs, ^{
-        if (!gMacroRunning) {
-            return;
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMacroGapMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (!gMacroRunning) {
-                return;
-            }
-            StartForcedButtonHold(FLORK_MACRO_BUTTON_POWER_KICK, kMacroPowerKickHoldMs, ^{
-                if (!gMacroRunning) {
-                    return;
-                }
-                FinishMacroDb();
-            });
-        });
-    });
+    [[MBHumanMacro shared] firePass:CGPointMake(1.0, 0.0)
+                             shoot:CGPointMake(2.0, 0.0)
+                            inView:gMacroWindow];
 }
+
+static void StartMacroDbFromKickTouch(void) {
+    TriggerHumanMacroSequence(true);
+}
+
+static void StartMacroDb(void) {
+    TriggerHumanMacroSequence(false);
+}
+
+void StartMacroPentaClickPowerKick(void) {
+    TriggerHumanMacroSequence(false);
+}
+
 static bool IsMacroTouchEventStale(UIEvent *event) {
     if (!event) {
         return false;
@@ -836,7 +807,7 @@ static void StartMacroDbFromLiveButtonEvent(UIEvent *event) {
     }
 
     gMacroQueuedCount = 0;
-   StartMacroPentaClickPowerKick();
+    StartMacroPentaClickPowerKick();
 }
 
 static void PollGamePad(void) {
@@ -1100,6 +1071,7 @@ static bool GetKickRightHalfFrame(CGRect *outFrame) {
 
 @implementation FlorkKickOverlayTarget
 - (void)handleTouchDown:(id)sender {
+    (void)sender;
     StartMacroDb();
 }
 @end
@@ -1131,7 +1103,7 @@ static void RefreshKickOverlayFrame(void) {
     gKickOverlayButton.frame = rightHalfFrame;
 }
 
-static void InstallKickOverlay(void) {
+static void __attribute__((unused)) InstallKickOverlay(void) {
     if (gKickOverlayWindow) {
         return;
     }
@@ -1309,12 +1281,11 @@ static void LayoutMacroButtonForCurrentOrientation(void) {
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
-    
-    // Garante que apenas toques no botão sejam registrados
+
     if (hitView && gMacroButton && [hitView isDescendantOfView:gMacroButton]) {
         return hitView;
     }
-    
+
     return nil;
 }
 
@@ -1328,6 +1299,7 @@ static void LayoutMacroButtonForCurrentOrientation(void) {
 
 @implementation FlorkMacroButtonTarget
 - (void)handleTap:(id)sender forEvent:(UIEvent *)event {
+    (void)sender;
     StartMacroDbFromLiveButtonEvent(event);
 }
 
@@ -1348,6 +1320,7 @@ static void LayoutMacroButtonForCurrentOrientation(void) {
 }
 
 - (void)handleScreenChange:(NSNotification *)notification {
+    (void)notification;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120ull * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         LayoutMacroButtonForCurrentOrientation();
     });
@@ -1383,25 +1356,20 @@ static void __attribute__((unused)) InstallFloatingButton(void) {
     rootController.view.exclusiveTouch = NO;
     gMacroWindow.rootViewController = rootController;
 
-    // ========================================================
-    // ngc p n aparecer na tela
-    // ========================================================
     MacroSecureContainer *secureContainer = [[MacroSecureContainer alloc] initWithFrame:rootController.view.bounds];
     secureContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     secureContainer.secureTextEntry = YES;
     secureContainer.backgroundColor = UIColor.clearColor;
     secureContainer.textColor = UIColor.clearColor;
-    secureContainer.text = @" "; // Força a ativação da camada de senha
+    secureContainer.text = @" ";
     secureContainer.userInteractionEnabled = YES;
     secureContainer.multipleTouchEnabled = YES;
     secureContainer.exclusiveTouch = NO;
     [rootController.view addSubview:secureContainer];
 
-    // Força o layout para o iOS gerar as camadas internas
     [rootController.view layoutIfNeeded];
     [secureContainer layoutIfNeeded];
 
-    // Busca a camada 'Canvas' blindada
     UIView *secureCanvas = secureContainer.subviews.firstObject;
     for (UIView *subview in secureContainer.subviews) {
         if ([NSStringFromClass([subview class]) containsString:@"Canvas"]) {
@@ -1418,9 +1386,7 @@ static void __attribute__((unused)) InstallFloatingButton(void) {
         secureCanvas.exclusiveTouch = NO;
         secureCanvas.clipsToBounds = NO;
     }
-    // ========================================================
 
-    // Criação do botão original
     gMacroButton = [UIButton buttonWithType:UIButtonTypeCustom];
     gMacroButton.frame = rootController.view.bounds;
     gMacroButton.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1438,23 +1404,19 @@ static void __attribute__((unused)) InstallFloatingButton(void) {
 
     gMacroTarget = [[FlorkMacroButtonTarget alloc] init];
     [gMacroButton addTarget:gMacroTarget action:@selector(handleTap:forEvent:) forControlEvents:(UIControlEventTouchDown | UIControlEventTouchDownRepeat)];
-    
+
     UIPanGestureRecognizer *panGesture = [[UIPanGestureRecognizer alloc] initWithTarget:gMacroTarget action:@selector(handlePan:)];
     panGesture.cancelsTouchesInView = NO;
     panGesture.delaysTouchesBegan = NO;
     panGesture.delaysTouchesEnded = NO;
     [gMacroButton addGestureRecognizer:panGesture];
-    
-    // ========================================================
-    // sla q prr e essa so copiei e colei
-    // ========================================================
+
     if (secureCanvas) {
         [secureCanvas addSubview:gMacroButton];
     } else {
-        [secureContainer addSubview:gMacroButton]; // Fallback de segurança
+        [secureContainer addSubview:gMacroButton];
     }
 
-    // Mantém as notificações e configurações originais
     [NSNotificationCenter.defaultCenter addObserver:gMacroTarget
                                            selector:@selector(handleScreenChange:)
                                                name:UIApplicationDidChangeStatusBarOrientationNotification
