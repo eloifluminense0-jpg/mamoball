@@ -1146,7 +1146,7 @@ static void __attribute__((unused)) InstallKickOverlay(void) {
     dispatch_source_set_timer(gKickOverlayTimer,
                               dispatch_time(DISPATCH_TIME_NOW, 500ull * NSEC_PER_MSEC),
                               200ull * NSEC_PER_MSEC,
-                              50ull * NSEC_PER_MSEC);
+                              50ull * 1000ull);
     dispatch_source_set_event_handler(gKickOverlayTimer, ^{
         @autoreleasepool {
             RefreshKickOverlayFrame();
@@ -1446,7 +1446,11 @@ static void FlorkEntry(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             StartTouchPolicyTimer();
             InstallFloatingButton();
-[[MBAimLine shared] start];
+            [[MBAimLine shared] start];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6ull * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{
+                [[MBAimLine shared] dumpCandidates];
+            });
         });
     }
 }
