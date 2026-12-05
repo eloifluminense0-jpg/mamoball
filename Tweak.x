@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import "MBHumanMacro.h"
+#import "MBAimLine.h"
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
@@ -1445,6 +1446,7 @@ static void FlorkEntry(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             StartTouchPolicyTimer();
             InstallFloatingButton();
+[[MBAimLine shared] start];
         });
     }
 }
